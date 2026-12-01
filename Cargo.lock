@@ -1226,8 +1226,8 @@ dependencies = [
 
 [[package]]
 name = "trunk-recorder-plugin"
-version = "0.9.0"
-source = "git+https://github.com/TrunkRecorder/trunk-recorder-pro?rev=d9b1f16dd49d507e22d0835039144ac4e1e7e43b#d9b1f16dd49d507e22d0835039144ac4e1e7e43b"
+version = "0.21.0"
+source = "git+https://github.com/TrunkRecorder/trunk-recorder-pro?tag=v0.6.0#ecd12aebd2cdc6042576ba95370796dc977ac949"
 dependencies = [
  "schemars",
  "serde",

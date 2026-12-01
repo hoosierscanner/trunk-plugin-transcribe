@@ -322,6 +322,7 @@ pub(crate) mod tests {
     use std::path::Path;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
+    use trunk_recorder_plugin::SystemKind;
     use trunk_recorder_plugin::testing::{self, MockServer};
     use trunk_recorder_plugin::{CallRecord, ConcludedCall, HostInfo, Setup, SrcEntry, System};
 
@@ -582,8 +583,9 @@ pub(crate) mod tests {
         own.engine.model = "big".into();
         let system = |short: &str, config: Option<SystemConfig>, settings: Config| System {
             index: 0,
+            id: 0,
             short_name: short.into(),
-            kind: "p25".into(),
+            kind: SystemKind::P25,
             name: format!("{short} name"),
             fcc: Default::default(),
             fcc_call_sign: String::new(),

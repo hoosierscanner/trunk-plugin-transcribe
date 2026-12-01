@@ -334,6 +334,7 @@ mod tests {
             record: CallRecord { short_name: "sys1".into(), talkgroup: 1, call_length: 3.0, ..Default::default() },
             audio,
             json: true,
+            products: Vec::new(),
         }
     }
 
@@ -451,7 +452,7 @@ mod tests {
         assert!(f.archive.on_page(req, p));
         assert!(!f.archive.running());
         assert_eq!(queries(&f).len(), 1);
-        let warns = logs(&f, Level::Warn);
+        let warns = logs(&f, Level::Warning);
         assert_eq!(warns, ["archive pass: the recorder's call store answered: the call store is off"]);
         assert!(f.archive.begin(Mode::Start, DAY_MS * 50).unwrap());
         assert_eq!(queries(&f).len(), 2);
@@ -555,7 +556,7 @@ mod tests {
         assert!(r.is_err(), "{r:?}");
         assert!(!f.archive.running());
         assert!(queries(&f).is_empty());
-        assert_eq!(logs(&f, Level::Warn).len(), 1);
+        assert_eq!(logs(&f, Level::Warning).len(), 1);
     }
 
     #[test]
@@ -598,7 +599,7 @@ mod tests {
         assert!(f.archive.running());
         assert!(f.archive.check_timeout(Instant::now() + Duration::from_secs(61)));
         assert!(!f.archive.running());
-        assert_eq!(logs(&f, Level::Warn), ["archive pass: no answer from the recorder's call store in 60 s"]);
+        assert_eq!(logs(&f, Level::Warning), ["archive pass: no answer from the recorder's call store in 60 s"]);
         let req = queries(&f)[0].0;
         assert!(!f.archive.on_page(req, page(vec![stored("late", true)], None)), "a late page is not the pass's");
         assert!(f.archive.begin(Mode::Start, DAY_MS * 50).unwrap(), "a new pass can start");

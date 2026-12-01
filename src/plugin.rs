@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use trunk_recorder_plugin::{Action, CallsPage, ConcludedCall, Endpoint, EndpointState, Host, Manifest, Metrics, Outcome, Plugin, Reply, Setup, State, topic};
+use trunk_recorder_plugin::{Action, CallsPage, ConcludedCall, Endpoint, EndpointState, Host, Manifest, Metrics, Outcome, Plugin, Reply, Setup, State, Topic};
 
 use crate::archive::{Archive, Mode};
 use crate::audio::test_tone;
@@ -109,7 +109,7 @@ impl Plugin for Transcribe {
     fn manifest() -> Manifest {
         Manifest {
             name: "Transcribe".into(),
-            subscribe: vec![topic::CALL_CONCLUDED.into()],
+            subscribe: vec![Topic::CallConcluded],
             audio_formats: vec![],
             live_settings: true,
             ..trunk_recorder_plugin::manifest!()
@@ -555,7 +555,7 @@ mod tests {
     fn the_manifest_is_transcribe() {
         let m = trunk_recorder_plugin::describe::<Transcribe>();
         assert_eq!((m.id.as_str(), m.name.as_str(), m.api), ("transcribe", "Transcribe", 1));
-        assert_eq!(m.subscribe, ["call.concluded"]);
+        assert_eq!(m.subscribe, [Topic::CallConcluded]);
         assert!(m.live_settings && m.config.is_some() && m.system_config.is_some());
     }
 
@@ -606,7 +606,7 @@ mod tests {
         let s = engine();
         let dir = testing::temp_dir("plugin");
         let c = speech_call(&dir, 201);
-        let stored = StoredCall { path: c.path.clone(), record: c.call.clone(), audio: true, json: true };
+        let stored = StoredCall { path: c.path.clone(), record: c.call.clone(), audio: true, json: true, products: Vec::new() };
         let page = CallsPage { entries: vec![stored], next: None, error: None };
         let out = testing::run::<Transcribe>([HostMessage::Hello(hello_with(&dir, s.url(), json!({}))), HostMessage::Calls { request: 1, page }]);
         assert!(out.ready());
@@ -668,7 +668,7 @@ mod tests {
         assert_eq!(out.results().iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [(c.path.as_str(), Outcome::Ok)]);
         assert!(s2.requests().iter().any(|r| r.path == "/v1/audio/transcriptions"), "the call went to the new engine");
         assert!(!s1.requests().iter().any(|r| r.path == "/v1/audio/transcriptions"));
-        assert!(out.logs().iter().any(|(l, m)| *l == Level::Warn && m.contains("Concurrency")), "{:?}", out.logs());
+        assert!(out.logs().iter().any(|(l, m)| *l == Level::Warning && m.contains("Concurrency")), "{:?}", out.logs());
         assert_eq!(out.status().map(|s| s.0), Some(State::Ok));
 
         let out =

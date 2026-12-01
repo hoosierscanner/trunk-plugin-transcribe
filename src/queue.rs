@@ -689,7 +689,7 @@ mod tests {
         assert_eq!(results[0].1, Outcome::Failed);
         assert!(results[0].2.starts_with("gave up: down"), "{:?}", results[0]);
         assert_eq!(*failures.lock().unwrap(), vec![failed(&p, "gave up: down", true)]);
-        let warns: Vec<String> = o.logs().into_iter().filter(|(l, _)| *l == Level::Warn).map(|(_, m)| m).collect();
+        let warns: Vec<String> = o.logs().into_iter().filter(|(l, _)| *l == Level::Warning).map(|(_, m)| m).collect();
         assert_eq!(warns, (1..=3).map(|n| format!("retry {n}/3 for {p}: down")).collect::<Vec<_>>());
         let s = q.snapshot();
         assert_eq!(s.retries, 3);
@@ -737,7 +737,7 @@ mod tests {
         assert_eq!(*failures.lock().unwrap(), vec![failed(&pa1, "queue full", false), failed(&pl1, "queue full", false)]);
         let o = out.output();
         assert_eq!(o.results(), vec![(pl1, Outcome::Failed, "queue full".into(), String::new())]);
-        let warns = o.logs().into_iter().filter(|(l, m)| *l == Level::Warn && m.contains("queue full")).count();
+        let warns = o.logs().into_iter().filter(|(l, m)| *l == Level::Warning && m.contains("queue full")).count();
         assert_eq!(warns, 1, "the full warning comes at most once a minute");
         let s = q.snapshot();
         assert_eq!((s.queued, s.live, s.in_flight, s.failed), (3, 3, 1, 2));
