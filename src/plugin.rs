@@ -15,6 +15,11 @@ use trunk_recorder_plugin::{Action, CallsPage, ConcludedCall, Endpoint, Endpoint
 
 use crate::archive::{Archive, Mode};
 use crate::audio::test_tone;
+/// How far back an emergency call pulls earlier calls into the router's own engine.
+const EMERGENCY_LOOKBACK_MS: i64 = 5 * 60 * 1000;
+/// The model the router's own engine names; calls it already did are not done again.
+const EMERGENCY_MODEL: &str = "thinline-whisper-turbo-r05";
+
 use crate::config::{ACTION_RETRANSCRIBE, ACTION_TEST, Config, EngineConfig, HttpConfig, SystemConfig};
 use crate::engine::{Audio, Engine, EngineError, host_of};
 use crate::http::{self, AppState, Health, ServerHandle};
@@ -203,6 +208,12 @@ impl Plugin for Transcribe {
 
     fn call_concluded(&mut self, call: ConcludedCall) {
         let path = call.path.clone();
+        if call.call.emergency {
+            // The calls just before it are transcribed again by the router's own engine; the router sends the
+            // emergency call itself, and the next minutes' calls, there too.
+            let at = crate::work::start_ms(&call.call);
+            lock(&self.archive).emergency(at - EMERGENCY_LOOKBACK_MS, at, EMERGENCY_MODEL, now_ms());
+        }
         if !self.queue.push(call, Kind::Live) {
             self.host.call_result(&path, Outcome::Skipped, "already queued", "");
         }
@@ -467,6 +478,7 @@ impl Upkeep {
             }
         }
         lock(&self.archive).check_timeout(now);
+        lock(&self.archive).start_pending(EMERGENCY_MODEL, now_ms());
         let (every_minutes, retention_days) = {
             let c = read(&ctx.config);
             (c.archive.every_minutes, c.store.retention_days)

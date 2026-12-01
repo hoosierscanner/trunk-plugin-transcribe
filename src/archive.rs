@@ -31,6 +31,9 @@ pub enum Mode {
     Periodic,
     /// Calls whose transcript came from a model other than `model`.
     Retranscribe { everything: bool, model: String },
+    /// After an emergency call: the calls that started in `from..to` (Unix ms), again with `model` (the
+    /// engine router is told by the file name to use its own engine).
+    Emergency { from: i64, to: i64, model: String },
 }
 
 impl Mode {
@@ -39,6 +42,7 @@ impl Mode {
             Mode::Start => "start".into(),
             Mode::Periodic => "periodic".into(),
             Mode::Retranscribe { everything, .. } => format!("re-transcribe{}", if *everything { " of everything" } else { "" }),
+            Mode::Emergency { .. } => "emergency look-back".into(),
         }
     }
 }
@@ -49,6 +53,8 @@ struct Pass {
     mode: Mode,
     /// The window's lower bound, asked on every page.
     from: Option<i64>,
+    /// Its upper bound (an emergency look-back only).
+    to: Option<i64>,
     /// Re-transcribe only: the paths to do again.
     candidates: HashSet<String>,
     /// Ends at the first page with nothing to do (a periodic pass, unless the last pass paused).
@@ -68,13 +74,15 @@ pub struct Archive {
     days: Arc<AtomicU32>,
     capture_dir: PathBuf,
     pass: Option<Pass>,
+    /// Emergency look-backs asked for while a pass ran: (from, to) in Unix ms.
+    pending: Vec<(i64, i64)>,
     /// The last pass paused with calls left: the next periodic one goes through the whole window.
     resume: bool,
 }
 
 impl Archive {
     pub fn new(host: Host, store: Store, queue: Arc<Queue>, systems: Arc<RwLock<Vec<SystemView>>>, days: Arc<AtomicU32>, capture_dir: PathBuf) -> Archive {
-        Archive { host, store, queue, systems, days, capture_dir, pass: None, resume: false }
+        Archive { host, store, queue, systems, days, capture_dir, pass: None, pending: Vec::new(), resume: false }
     }
 
     pub fn running(&self) -> bool {
@@ -89,10 +97,12 @@ impl Archive {
         }
         let from = match &mode {
             Mode::Retranscribe { everything: true, .. } => None,
+            Mode::Emergency { from, .. } => Some(*from),
             _ => Some(now_ms - i64::from(self.days.load(Ordering::Relaxed)) * DAY_MS),
         };
+        let to = if let Mode::Emergency { to, .. } = &mode { Some(*to) } else { None };
         let mut candidates = HashSet::new();
-        if let Mode::Retranscribe { model, .. } = &mode {
+        if let Mode::Retranscribe { model, .. } | Mode::Emergency { model, .. } = &mode {
             match self.store.retranscribe_candidates(model, from) {
                 Ok(paths) if paths.is_empty() => {
                     let window = if from.is_some() { format!(" in the last {} days", self.days.load(Ordering::Relaxed)) } else { String::new() };
@@ -113,12 +123,32 @@ impl Archive {
                 self.resume = false;
                 false
             }
-            Mode::Retranscribe { .. } => false,
+            Mode::Retranscribe { .. } | Mode::Emergency { .. } => false,
         };
         self.host.info(format!("archive pass started ({})", mode.label()));
-        let request = self.host.calls(CallsQuery { from, limit: Some(PAGE), ..Default::default() });
-        self.pass = Some(Pass { request, mode, from, candidates, stop_early, asked: Instant::now(), queued: 0, skipped: 0, pages: 0 });
+        let request = self.host.calls(CallsQuery { from, to, limit: Some(PAGE), ..Default::default() });
+        self.pass = Some(Pass { request, mode, from, to, candidates, stop_early, asked: Instant::now(), queued: 0, skipped: 0, pages: 0 });
         Ok(true)
+    }
+
+    /// An emergency call came in: look back over `from..to`. Asked while a pass runs, it waits its turn.
+    pub fn emergency(&mut self, from: i64, to: i64, model: &str, now_ms: i64) {
+        match self.begin(Mode::Emergency { from, to, model: model.to_string() }, now_ms) {
+            Ok(true) => {}
+            Ok(false) => self.pending.push((from, to)),
+            Err(e) => self.host.warn(e),
+        }
+    }
+
+    /// Starts the look-backs that waited for a pass to end, as one window.
+    pub fn start_pending(&mut self, model: &str, now_ms: i64) {
+        if self.pass.is_some() || self.pending.is_empty() {
+            return;
+        }
+        let from = self.pending.iter().map(|w| w.0).min().unwrap_or(now_ms);
+        let to = self.pending.iter().map(|w| w.1).max().unwrap_or(now_ms);
+        self.pending.clear();
+        self.emergency(from, to, model, now_ms);
     }
 
     /// Ends the pass when the page it asked for has not come in `PAGE_TIMEOUT`; true when it did.
@@ -148,10 +178,10 @@ impl Archive {
         let stop = pass.stop_early && queued == 0 && skipped == 0;
         if paused {
             self.host.info(format!("archive pass paused: {} calls queued, the rest waits for the next pass", self.queue.archive_waiting()));
-            self.resume = !matches!(pass.mode, Mode::Retranscribe { .. });
+            self.resume = matches!(pass.mode, Mode::Start | Mode::Periodic);
             self.finish(&pass);
         } else if let Some(cursor) = page.next.filter(|_| !stop) {
-            pass.request = self.host.calls(CallsQuery { from: pass.from, cursor: Some(cursor), limit: Some(PAGE), ..Default::default() });
+            pass.request = self.host.calls(CallsQuery { from: pass.from, to: pass.to, cursor: Some(cursor), limit: Some(PAGE), ..Default::default() });
             pass.asked = Instant::now();
             self.pass = Some(pass);
         } else {
@@ -168,7 +198,8 @@ impl Archive {
     /// archive work; returns (queued, skipped, whether it stopped there).
     fn work_page(&self, pass: &Pass, entries: &[StoredCall]) -> (u32, u32, bool) {
         let budget = (self.queue.max() / 2).max(1);
-        let retranscribe = matches!(pass.mode, Mode::Retranscribe { .. });
+        let retranscribe = matches!(pass.mode, Mode::Retranscribe { .. } | Mode::Emergency { .. });
+        let emergency = matches!(pass.mode, Mode::Emergency { .. });
         let settled = if retranscribe {
             Default::default()
         } else {
@@ -210,8 +241,13 @@ impl Archive {
                 files: CallFiles { json: self.capture_dir.join(format!("{}.json", e.path)), wav: self.capture_dir.join(format!("{}.wav", e.path)), m4a: None },
             };
             let kind = if retranscribe { Kind::Retranscribe } else { Kind::Archive };
+            if emergency {
+                crate::work::force_engine(&e.path, true);
+            }
             if self.queue.push(call, kind) {
                 queued += 1;
+            } else if emergency {
+                crate::work::force_engine(&e.path, false);
             }
         }
         (queued, skipped, false)
@@ -457,6 +493,29 @@ mod tests {
         assert!(queries(&f).is_empty());
         assert!(!f.archive.running());
         assert!(logs(&f, Level::Info).contains(&"re-transcribe: nothing to do in the last 7 days, every transcript is from m1".to_string()));
+    }
+
+    #[test]
+    fn an_emergency_look_back_queues_the_window_and_waits_for_a_running_pass() {
+        let s = Store::in_memory();
+        s.put(&row("a", Status::Ok, 1, Some("m1")), &[]).unwrap();
+        s.put(&row("b", Status::Ok, 1, Some("m2")), &[]).unwrap();
+        let mut f = fixture(s);
+        let now = 301_000; // the stored rows start at 1000 ms, inside the window
+        f.archive.emergency(now - 300_000, now, "m2", now);
+        let q = queries(&f);
+        assert_eq!((q[0].1.from, q[0].1.to), (Some(now - 300_000), Some(now)), "asks only for the window");
+        assert!(logs(&f, Level::Info).contains(&"archive pass started (emergency look-back)".to_string()));
+        // While it runs, a second emergency waits.
+        f.archive.emergency(now - 300_000, now + 60_000, "m2", now);
+        assert_eq!(queries(&f).len(), 1);
+        // The window's calls: only the one not already from m2 is queued, and it is marked for the router.
+        assert!(f.archive.on_page(q[0].0, page(vec![stored("a", true), stored("b", true)], None)));
+        assert_eq!(drained(&f, 1), [pair("Retranscribe", "a")]);
+        assert!(!f.archive.running());
+        f.archive.start_pending("m2", now);
+        let q = queries(&f);
+        assert_eq!((q[1].1.from, q[1].1.to), (Some(now - 300_000), Some(now + 60_000)));
     }
 
     #[test]

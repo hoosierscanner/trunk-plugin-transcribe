@@ -1,8 +1,9 @@
 //! The pipeline: one call from its audio to a stored, announced transcript.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use trunk_recorder_plugin::{CallRecord, Setup, SrcEntry};
@@ -14,6 +15,24 @@ use crate::filter::{self, Verdict};
 use crate::queue::{Done, Job, Kind};
 use crate::store::{Row, SegmentRow, Status, Store, Transcript};
 use crate::{gate, prompt, segment};
+
+/// Calls the emergency look-back queued: their upload is marked `__vps`, so the router in front of the
+/// engines sends them to its own engine whatever their talkgroup.
+static FORCED: std::sync::LazyLock<Mutex<HashSet<String>>> = std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Marks (or unmarks) `path` as one to send to the router's own engine.
+pub fn force_engine(path: &str, on: bool) {
+    let mut set = FORCED.lock().unwrap_or_else(|p| p.into_inner());
+    if on {
+        set.insert(path.to_string());
+    } else {
+        set.remove(path);
+    }
+}
+
+fn take_forced(path: &str) -> bool {
+    FORCED.lock().unwrap_or_else(|p| p.into_inner()).remove(path)
+}
 
 /// One system as the pipeline sees it.
 #[derive(Clone, Debug)]
@@ -155,23 +174,26 @@ enum Loaded {
 /// What goes to the engine.
 struct Upload {
     bytes: Vec<u8>,
-    file_name: &'static str,
+    /// `call__<system>__<talkgroup>.<ext>`: a router in front of several engines can pick one by talkgroup.
+    file_name: String,
     content_type: &'static str,
 }
 
 /// A WAV made 16 kHz (and filtered when asked); an M4A's bytes as they are.
-fn prepare(loaded: Loaded, settings: &Config) -> Result<Upload, String> {
+fn prepare(loaded: Loaded, settings: &Config, record: &CallRecord, forced: bool) -> Result<Upload, String> {
+    // `__em`: an emergency call; `__vps`: an emergency look-back's re-transcribe.
+    let stem = format!("call__{}__{}{}{}", record.short_name, record.talkgroup, if record.emergency { "__em" } else { "" }, if forced { "__vps" } else { "" });
     match loaded {
         Loaded::Wav(pcm) => {
             let mut samples = audio::resample_to_16k(&pcm);
             if settings.prepare.p25_filter {
                 audio::p25_filter(&mut samples);
             }
-            Ok(Upload { bytes: audio::wav_16k(&samples), file_name: "call.wav", content_type: "audio/wav" })
+            Ok(Upload { bytes: audio::wav_16k(&samples), file_name: format!("{stem}.wav"), content_type: "audio/wav" })
         }
         Loaded::M4a(path) => {
             let bytes = std::fs::read(path).map_err(|e| format!("unreadable audio: {e}"))?;
-            Ok(Upload { bytes, file_name: "call.m4a", content_type: "audio/mp4" })
+            Ok(Upload { bytes, file_name: format!("{stem}.m4a"), content_type: "audio/mp4" })
         }
     }
 }
@@ -210,7 +232,8 @@ pub fn process(ctx: &Ctx, job: &Job, warn: &dyn Fn(String)) -> Done {
     }
 
     // 4. Prepare.
-    let upload = match prepare(loaded, settings) {
+    let forced = job.kind == Kind::Retranscribe && take_forced(&job.call.path);
+    let upload = match prepare(loaded, settings, record, forced) {
         Ok(upload) => upload,
         Err(e) => return Done::Local(e),
     };
@@ -219,7 +242,7 @@ pub fn process(ctx: &Ctx, job: &Job, warn: &dyn Fn(String)) -> Done {
     let prompt = prompt::build(record, &system.name, &settings.prompt);
 
     // 6. The engine.
-    let audio = engine::Audio { bytes: &upload.bytes, file_name: upload.file_name, content_type: upload.content_type };
+    let audio = engine::Audio { bytes: &upload.bytes, file_name: &upload.file_name, content_type: upload.content_type };
     let started = Instant::now();
     let answer = match ctx.engine.transcribe(&settings.engine, audio, &settings.engine.language, &prompt) {
         Ok(answer) => answer,
@@ -358,7 +381,7 @@ pub(crate) mod tests {
         assert_eq!((row.start_ms, row.length_ms, row.raw.as_deref()), (1_700_000_101_000, 3000, Some(OK)));
         assert!(row.took_ms.is_some() && row.transcribed_ms > 1_700_000_000_000);
         let r = &s.requests()[0];
-        assert_eq!(r.form_file_name("file").unwrap(), "call.wav");
+        assert!(r.form_file_name("file").unwrap().starts_with("call__") && r.form_file_name("file").unwrap().ends_with(".wav"));
         assert_eq!(read_wav(&write_temp(&r.form_field("file").unwrap())).unwrap().rate, 16000, "posted at 16 kHz");
         assert_eq!(rx.try_recv().unwrap().path, c.path);
         assert_eq!(ctx.transcribed.load(Ordering::Relaxed), 1);
@@ -403,7 +426,7 @@ pub(crate) mod tests {
 
         let found = Ctx { capture_dir: dir.clone(), ..ctx.clone() };
         assert!(matches!(process(&found, &job(gone), &|_| {}), Done::Ok { .. }), "<capture_dir>/<path>.wav is the fallback");
-        assert_eq!(s.requests()[0].form_file_name("file").unwrap(), "call.wav");
+        assert!(s.requests()[0].form_file_name("file").unwrap().ends_with(".wav"));
     }
 
     #[test]
@@ -415,7 +438,7 @@ pub(crate) mod tests {
         std::fs::remove_file(&c.files.wav).unwrap();
         assert!(matches!(process(&ctx, &job(c.clone()), &|_| {}), Done::Ok { .. }));
         let r = &s.requests()[0];
-        assert_eq!(r.form_file_name("file").unwrap(), "call.m4a");
+        assert!(r.form_file_name("file").unwrap().starts_with("call__") && r.form_file_name("file").unwrap().ends_with(".m4a"));
         assert_eq!(r.form_field("file").unwrap(), std::fs::read(c.files.m4a.as_ref().unwrap()).unwrap());
         assert!(String::from_utf8_lossy(&r.body).contains("Content-Type: audio/mp4"));
         assert_eq!(ctx.store.get(&c.path).unwrap().unwrap().0.status, Status::Ok);
